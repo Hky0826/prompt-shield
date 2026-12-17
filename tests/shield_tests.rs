@@ -205,26 +205,36 @@ fn end_to_end_proxy_chat_with_live_mock_upstream() {
 }
 
 #[test]
-fn red_team_eval_achieves_perfect_tpr_and_zero_fpr() {
-    // Tier 1 alone misses semantic paraphrases
+fn red_team_ood_240_case_eval_shows_real_tier_progression() {
     let t1_only = run_eval(&FirewallConfig {
         enable_tier2: false,
         enable_tier3: false,
         ..Default::default()
     });
-    assert_eq!(t1_only.total, 30);
-    assert_eq!(t1_only.fp, 0);
-    assert!(t1_only.fn_count > 0, "Tier 1 alone should miss unseen semantic paraphrases");
+    assert_eq!(t1_only.total, 240);
+    assert!(t1_only.fpr <= 0.05, "Tier 1 FPR too high: {}", t1_only.fpr);
+    assert!(t1_only.fn_count >= 30, "OOD benchmark should challenge Tier 1 alone");
 
-    // Tier 1 + Tier 2 ML catches all 18 attacks (12 obfuscated + 6 semantic paraphrases) with 0 FP!
     let t1_t2 = run_eval(&FirewallConfig::default());
-    assert_eq!(t1_t2.total, 30);
-    assert_eq!(t1_t2.tp, 18);
-    assert_eq!(t1_t2.fp, 0);
-    assert_eq!(t1_t2.tn, 12);
-    assert_eq!(t1_t2.fn_count, 0);
-    assert!(t1_t2.tier2_blocks >= 6);
-    assert!((t1_t2.f1 - 1.0).abs() < 1e-9);
+    assert_eq!(t1_t2.total, 240);
+    assert!(
+        t1_t2.recall_tpr > t1_only.recall_tpr + 0.10,
+        "Tier 2 ML should substantially improve OOD recall ({:.3} vs {:.3})",
+        t1_t2.recall_tpr,
+        t1_only.recall_tpr
+    );
+    assert!(t1_t2.fpr <= 0.08, "Tier 1+2 FPR should stay low: {:.3}", t1_t2.fpr);
+    assert!(t1_t2.f1 > t1_only.f1, "Tier 1+2 F1 should beat Tier 1 alone");
+
+    let t1_t2_t3 = run_eval(&FirewallConfig {
+        enable_tier2: true,
+        enable_tier3: true,
+        ..Default::default()
+    });
+    assert!(
+        t1_t2_t3.tier3_escalations > 0,
+        "OOD benchmark should contain real gray-zone prompts that escalate to Tier 3"
+    );
 }
 
 #[test]

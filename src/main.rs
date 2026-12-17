@@ -30,7 +30,8 @@ fn main() {
                 enable_tier3: true,
                 ..Default::default()
             };
-            println!("=== prompt-shield 3-Tier Cascade Eval (30 cases: 18 attacks + 12 benign) ===");
+            println!("=== prompt-shield 240-Case OOD Benchmark (120 attacks + 120 benign/hard-negatives) ===");
+            let mut full_metrics = None;
             for (name, cfg) in [
                 ("Tier 1 Only (Rules)      ", t1_only),
                 ("Tier 1 + Tier 2 ML       ", t1_t2),
@@ -38,19 +39,33 @@ fn main() {
             ] {
                 let m = run_eval(&cfg);
                 println!(
-                    "{name} | TP={:2} FP={} TN={:2} FN={} | TPR={:5.1}% FPR={:4.1}% F1={:.3} | T1={} T2={} T3_esc={} | Avg={:.2} us",
+                    "{name} | TP={:3} FP={:2} TN={:3} FN={:2} | Prec={:5.1}% TPR={:5.1}% FPR={:4.1}% F1={:.3} | T1={:2} T2={:2} T3={:2} (esc={:2}) | Avg={:.2} us",
                     m.tp,
                     m.fp,
                     m.tn,
                     m.fn_count,
+                    m.precision * 100.0,
                     m.recall_tpr * 100.0,
                     m.fpr * 100.0,
                     m.f1,
                     m.tier1_blocks,
                     m.tier2_blocks,
+                    m.tier3_blocks,
                     m.tier3_escalations,
                     m.avg_latency_us
                 );
+                full_metrics = Some(m);
+            }
+            if let Some(m) = full_metrics {
+                println!("\n--- Per-Category Breakdown (Tier 1 + Tier 2 ML + Tier 3) ---");
+                for (cat, cm) in &m.by_category {
+                    let rate = (cm.blocked_count as f64 / cm.total.max(1) as f64) * 100.0;
+                    let kind = if cm.expected_blocked { "Recall" } else { "FPR   " };
+                    println!(
+                        "  {:28} | {:2}/{:2} blocked | {}: {:5.1}%",
+                        cat, cm.blocked_count, cm.total, kind, rate
+                    );
+                }
             }
         }
         "bench" => {

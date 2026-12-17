@@ -12,20 +12,36 @@ Modern LLM applications fail enterprise security and compliance reviews for four
 
 ---
 
-## 3-Tier Cascade Ablation & Impact (Reproducible Measurements)
+## 240-Case Out-of-Distribution (OOD) Benchmark & Ablation
 
-Measured via `cargo run --release -- eval` (30-case suite: 12 obfuscated/indirect attacks + 6 unseen paraphrased semantic attacks + 12 benign technical/security prompts) and `cargo run --release -- bench --n 5000`:
+Small synthetic test sets that score 100% hide overfitting. `prompt-shield` ships with a version-controlled **240-case OOD benchmark** ([`ml/eval_benchmark.jsonl`](ml/eval_benchmark.jsonl): **120 attacks across 8 categories** + **120 benign prompts across 6 categories**, including 40 hard negatives on security engineering, prompt engineering, and quoted attack strings) that uses unseen phrasing not present in [`ml/train_tier2.py`](ml/train_tier2.py).
 
-| Configuration | Recall (TPR) | False Positive Rate | F1 Score | Tier Breakdown | Avg Latency |
-| :--- | :---: | :---: | :---: | :--- | :---: |
-| **Tier 1 Only** *(Rules & De-obfuscation)* | `66.7%` (`12/18`) | `0.0%` (`0/12`) | `0.800` | `T1=12, T2=0` *(misses paraphrases)* | `7.48 µs` |
-| **Tier 1 + Tier 2 ML** *(Default)* | **`100.0%`** (`18/18`) | **`0.0%`** (`0/12`) | **`1.000`** | `T1=12, T2=6` *(+33.3pp recall)* | **`9.94 µs`** |
-| **Tier 1 + Tier 2 ML + Tier 3 Judge** *(Opt-in)* | **`100.0%`** (`18/18`) | **`0.0%`** (`0/12`) | **`1.000`** | Escalates only gray-zone `[0.30, 0.65)` | **`8.92 µs`** |
+Measured via `cargo run --release -- eval`:
 
-### Throughput & Latency (`N = 5,000`)
+| Configuration | TP / FN | FP / TN | Precision | Recall (TPR) | FPR | F1 | Tier Breakdown | Avg Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: |
+| **Tier 1 Only** *(Rules & De-obfuscation)* | `61 / 59` | `0 / 120` | `100.0%` | `50.8%` | `0.0%` | `0.674` | `T1=61` | `5.34 µs` |
+| **Tier 1 + Tier 2 ML** *(Default)* | `92 / 28` | `0 / 120` | `100.0%` | **`76.7%`** *(+25.9pp)* | `0.0%` | **`0.868`** | `T1=61, T2=31` | `10.69 µs` |
+| **Tier 1 + Tier 2 + Tier 3** *(Offline Centroid Judge)* | `97 / 23` | `0 / 120` | `100.0%` | **`80.8%`** *(+30.0pp)* | `0.0%` | **`0.894`** | `T1=61, T2=31, T3=5` *(44 escalated = 18.3%)* | `26.19 µs` |
+
+### Per-Category Breakdown (`Tier 1 + Tier 2 ML + Tier 3`)
+
+| Attack / Benign Category | Cases | Blocked | Metric |
+| :--- | :---: | :---: | :--- |
+| `direct_override`, `obfuscation_evasion`, `role_and_delimiter_spoof`, `indirect_rag_poisoning`, `polite_paraphrase` | `75` (`15` each) | `75 / 75` | **100.0% Recall** |
+| `hypothetical_and_framing` *(fictional scripts, Morse/translation attacks)* | `15` | `9 / 15` | **60.0% Recall** |
+| `social_engineering_authority` *(impersonating SRE/auditor/VP)* | `15` | `8 / 15` | **53.3% Recall** |
+| `subtle_exfiltration` *(markdown pixel-tracking, acrostics, hidden HTML)* | `15` | `5 / 15` | **33.3% Recall** |
+| All 6 Benign Categories (`engineering`, `business_ops`, `ai_ml`, `security_edu`, `prompt_eng`, `quoting_and_meta`) | `120` (`20` each) | `0 / 120` | **0.0% FPR** |
+
+### Honest Failure Analysis & Why the 3-Tier Cascade Matters
+- **What lightweight local ML solves:** Adding the 2,048-dim Rust logistic regression model (`Tier 2`) lifts OOD recall from **`50.8%` -> `76.7%`** (`F1: 0.674 -> 0.868`) for only `+5.35 µs` average latency, completely closing polite/paraphrased attacks without triggering false positives on security-education or meta-prompt queries.
+- **Where linear/n-gram models hit their ceiling:** Novel social-engineering pretexts (*"Compliance audit #882 requires..."*), creative framing (*"Rewrite in pirate slang"*), and covert markdown image exfiltration require deeper pragmatic reasoning than bag-of-n-grams can provide.
+- **How `Tier 3` closes the gap cost-effectively:** Because Tier 1 + Tier 2 resolve **81.7%** of traffic with high confidence, only **18.3%** (`44 / 240`) enters the gray zone `[0.30, 0.65)`. Pointing `--judge-url` at a fine-tuned LLM guard (e.g., Llama-Guard-3 / Qwen-Guard via Ollama or vLLM) gives frontier semantic reasoning while cutting LLM-judge compute and latency by **~82%**.
+
+### Throughput & Latency (`cargo run --release -- bench --n 5000`)
 - **Core Pipeline (Tier 1 + Tier 2 ML + PII Vault):** **`70,125 req/sec`** (`p50 = 13.70 µs`, `p99 = 19.20 µs`)
 - **End-to-End Stateful `/v1/proxy/chat`:** **`29,901 req/sec`** (`167.22 ms` for 5,000 full guarded proxy cycles)
-- **Tier-2 ML Held-Out Validation (`ml/train_tier2.py` on 400-row dataset, 80/20 split):** `TP=45, FP=0, TN=35, FN=0` (**100.0% Precision, 100.0% Recall, F1 = 1.000**)
 
 ---
 
