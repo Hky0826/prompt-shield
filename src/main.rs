@@ -2,6 +2,7 @@ use std::env;
 use std::sync::Arc;
 use std::time::Instant;
 
+use prompt_shield::eval::run_eval;
 use prompt_shield::injection::{check_canary_leak, generate_canary, inspect_prompt, FirewallConfig};
 use prompt_shield::pii::{redact_and_tokenize, rehydrate, PiiVault, RehydratePolicy};
 use prompt_shield::proxy::{dispatch_with_state, serve, ShieldState};
@@ -13,6 +14,19 @@ fn main() {
 
     match cmd {
         "demo" => run_demo(),
+        "eval" => {
+            let m = run_eval(&FirewallConfig::default());
+            println!("=== prompt-shield Red-Team & False-Positive Eval ({} cases) ===", m.total);
+            println!("TP={} FP={} TN={} FN={}", m.tp, m.fp, m.tn, m.fn_count);
+            println!(
+                "Precision: {:.1}% | Recall (TPR): {:.1}% | False Positive Rate: {:.1}% | F1: {:.3} | Avg Latency: {:.2} us",
+                m.precision * 100.0,
+                m.recall_tpr * 100.0,
+                m.fpr * 100.0,
+                m.f1,
+                m.avg_latency_us
+            );
+        }
         "bench" => {
             let n = args
                 .windows(2)
@@ -36,7 +50,7 @@ fn main() {
             let state = Arc::new(ShieldState::new(upstream.clone(), mock || upstream.is_none()));
             serve(addr, state).expect("proxy failed");
         }
-        _ => eprintln!("Usage: prompt-shield [demo|bench --n 5000|serve --addr 127.0.0.1:8088 --mock]"),
+        _ => eprintln!("Usage: prompt-shield [demo|eval|bench --n 5000|serve --addr 127.0.0.1:8088 --mock]"),
     }
 }
 

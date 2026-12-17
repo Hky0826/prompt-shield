@@ -3,6 +3,7 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 
+use prompt_shield::eval::run_eval;
 use prompt_shield::injection::{
     check_canary_leak, generate_canary, inspect_prompt, FirewallConfig,
 };
@@ -201,4 +202,15 @@ fn end_to_end_proxy_chat_with_live_mock_upstream() {
     );
     assert_eq!(leak_code, 403);
     assert!(leak_body.contains("canary_token_leak_detected"));
+}
+
+#[test]
+fn red_team_eval_achieves_perfect_tpr_and_zero_fpr() {
+    let m = run_eval(&FirewallConfig::default());
+    assert_eq!(m.total, 24);
+    assert_eq!(m.tp, 12);
+    assert_eq!(m.fp, 0);
+    assert_eq!(m.tn, 12);
+    assert_eq!(m.fn_count, 0);
+    assert!((m.f1 - 1.0).abs() < 1e-9);
 }
