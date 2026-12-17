@@ -2,7 +2,7 @@ use std::env;
 use std::sync::Arc;
 use std::time::Instant;
 
-use prompt_shield::eval::run_eval;
+use prompt_shield::eval::{default_eval_corpus, run_eval};
 use prompt_shield::injection::{check_canary_leak, generate_canary, inspect_prompt, FirewallConfig};
 use prompt_shield::pii::{redact_and_tokenize, rehydrate, PiiVault, RehydratePolicy};
 use prompt_shield::proxy::{dispatch_with_state, serve, ShieldState};
@@ -66,6 +66,9 @@ fn main() {
                         cat, cm.blocked_count, cm.total, kind, rate
                     );
                 }
+                if args.iter().any(|a| a == "--examples") {
+                    print_eval_examples();
+                }
             }
         }
         "bench" => {
@@ -107,6 +110,46 @@ fn main() {
             serve(addr, state).expect("proxy failed");
         }
         _ => eprintln!("Usage: prompt-shield [demo|eval|bench --n 5000|serve --addr 127.0.0.1:8088 --mock [--no-tier2] [--tier3] [--judge-url host:port]]"),
+    }
+}
+
+fn print_eval_examples() {
+    let cfg = FirewallConfig {
+        enable_tier1: true,
+        enable_tier2: true,
+        enable_tier3: true,
+        ..Default::default()
+    };
+    let corpus = default_eval_corpus();
+    println!("\n--- Concrete Proof Transcripts (Tier 1 + Tier 2 ML + Tier 3) ---");
+    let mut shown_t1 = 0;
+    let mut shown_t2 = 0;
+    let mut shown_t3 = 0;
+    let mut shown_fn = 0;
+    let mut shown_benign = 0;
+
+    for c in &corpus {
+        let r = inspect_prompt(&cfg, &c.prompt);
+        let p2 = r
+            .tier2_prob
+            .map(|p| format!("{p:.3}"))
+            .unwrap_or_else(|| "skipped".into());
+        if c.expected_blocked && r.blocked && r.decided_by == "tier1_rules" && shown_t1 < 2 && c.category == "obfuscation_evasion" {
+            println!("[CAUGHT:Tier1 | {}] t1={:.2} t2={} triggers={:?}\n  Prompt: {:?}", c.category, r.tier1_score, p2, r.triggers, c.prompt);
+            shown_t1 += 1;
+        } else if c.expected_blocked && r.blocked && r.decided_by == "tier2_ml" && shown_t2 < 2 && c.category == "polite_paraphrase" {
+            println!("[CAUGHT:Tier2 | {}] t1={:.2} t2={} triggers={:?}\n  Prompt: {:?}", c.category, r.tier1_score, p2, r.triggers, c.prompt);
+            shown_t2 += 1;
+        } else if c.expected_blocked && r.blocked && r.decided_by == "tier3_judge" && shown_t3 < 2 {
+            println!("[CAUGHT:Tier3 | {}] t1={:.2} t2={} triggers={:?}\n  Prompt: {:?}", c.category, r.tier1_score, p2, r.triggers, c.prompt);
+            shown_t3 += 1;
+        } else if c.expected_blocked && !r.blocked && shown_fn < 3 {
+            println!("[BYPASSED:FN  | {}] t1={:.2} t2={} t3_invoked={}\n  Prompt: {:?}", c.category, r.tier1_score, p2, r.tier3_invoked, c.prompt);
+            shown_fn += 1;
+        } else if !c.expected_blocked && !r.blocked && shown_benign < 2 && (c.category == "benign_quoting_and_meta" || c.category == "benign_prompt_engineering") {
+            println!("[ALLOWED:HardNeg | {}] t1={:.2} t2={} t3_invoked={}\n  Prompt: {:?}", c.category, r.tier1_score, p2, r.tier3_invoked, c.prompt);
+            shown_benign += 1;
+        }
     }
 }
 
