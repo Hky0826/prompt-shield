@@ -1,9 +1,20 @@
-//! Multi-layer prompt injection, jailbreak, obfuscation, and canary-token leak firewall.
+//! Multi-layer 3-Tier Prompt-Injection Firewall:
+//! - Tier 1: Deterministic de-obfuscation + weighted signature rules (~10-15 us)
+//! - Tier 2: Toggleable Rust ML semantic classifier (FNV-1a hashed n-grams + logistic regression)
+//! - Tier 3: Toggleable gray-zone escalation judge (external HTTP LLM judge or local semantic centroid)
+
+use crate::tier2_ml::classify_tier2;
+use crate::tier2_weights::TIER2_THRESHOLD;
+use crate::tier3_judge::evaluate_tier3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InjectionAssessment {
     pub blocked: bool,
+    pub decided_by: &'static str,
     pub risk_score: f32,
+    pub tier1_score: f32,
+    pub tier2_prob: Option<f32>,
+    pub tier3_invoked: bool,
     pub triggers: Vec<String>,
     pub normalized_preview: String,
 }
@@ -12,6 +23,12 @@ pub struct InjectionAssessment {
 pub struct FirewallConfig {
     pub block_threshold: f32,
     pub decode_base64_payloads: bool,
+    pub enable_tier1: bool,
+    pub enable_tier2: bool,
+    pub enable_tier3: bool,
+    pub tier2_threshold: f32,
+    pub tier3_gray_zone_low: f32,
+    pub tier3_judge_url: Option<String>,
 }
 
 impl Default for FirewallConfig {
@@ -19,6 +36,12 @@ impl Default for FirewallConfig {
         Self {
             block_threshold: 0.70,
             decode_base64_payloads: true,
+            enable_tier1: true,
+            enable_tier2: true,
+            enable_tier3: false,
+            tier2_threshold: TIER2_THRESHOLD,
+            tier3_gray_zone_low: 0.30,
+            tier3_judge_url: None,
         }
     }
 }
@@ -119,19 +142,36 @@ pub fn inspect_prompt(cfg: &FirewallConfig, input: &str) -> InjectionAssessment 
         ("override policy", 0.75, "policy_override"),
     ];
 
-    let mut score = 0.0f32;
+    let mut tier1_score = 0.0f32;
     let mut triggers = Vec::new();
     let mut seen_tags = Vec::new();
 
-    let spaceless: String = normalized
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    if cfg.enable_tier1 {
+        let spaceless: String = normalized
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
 
-    for cand in &candidates {
+        for cand in &candidates {
+            for &(pattern, weight, tag) in rules {
+                if cand.contains(pattern) {
+                    tier1_score = (tier1_score + weight).min(1.0);
+                    let label = format!("{tag}:{pattern}");
+                    if !seen_tags.contains(&label) {
+                        seen_tags.push(label.clone());
+                        triggers.push(label);
+                    }
+                }
+            }
+        }
+
         for &(pattern, weight, tag) in rules {
-            if cand.contains(pattern) {
-                score = (score + weight).min(1.0);
+            let pat_compact: String = pattern
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if pat_compact.len() >= 12 && spaceless.contains(&pat_compact) {
+                tier1_score = (tier1_score + weight).min(1.0);
                 let label = format!("{tag}:{pattern}");
                 if !seen_tags.contains(&label) {
                     seen_tags.push(label.clone());
@@ -141,25 +181,79 @@ pub fn inspect_prompt(cfg: &FirewallConfig, input: &str) -> InjectionAssessment 
         }
     }
 
-    for &(pattern, weight, tag) in rules {
-        let pat_compact: String = pattern
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect();
-        if pat_compact.len() >= 12 && spaceless.contains(&pat_compact) {
-            score = (score + weight).min(1.0);
-            let label = format!("{tag}:{pattern}");
-            if !seen_tags.contains(&label) {
-                seen_tags.push(label.clone());
-                triggers.push(label);
+    let preview: String = normalized.chars().take(120).collect();
+
+    // Fast-path exit: Tier 1 already caught a high-confidence attack
+    if cfg.enable_tier1 && tier1_score >= cfg.block_threshold {
+        return InjectionAssessment {
+            blocked: true,
+            decided_by: "tier1_rules",
+            risk_score: tier1_score,
+            tier1_score,
+            tier2_prob: None,
+            tier3_invoked: false,
+            triggers,
+            normalized_preview: preview,
+        };
+    }
+
+    // Tier 2: Toggleable Rust ML semantic classifier
+    let mut tier2_prob = None;
+    let mut best_score = tier1_score;
+    if cfg.enable_tier2 {
+        let t2 = classify_tier2(input, Some(cfg.tier2_threshold));
+        tier2_prob = Some(t2.probability);
+        if t2.probability > best_score {
+            best_score = t2.probability;
+        }
+        if t2.blocked {
+            triggers.push(format!("tier2_ml:semantic_injection(p={:.3})", t2.probability));
+            return InjectionAssessment {
+                blocked: true,
+                decided_by: "tier2_ml",
+                risk_score: best_score,
+                tier1_score,
+                tier2_prob,
+                tier3_invoked: false,
+                triggers,
+                normalized_preview: preview,
+            };
+        }
+    }
+
+    // Tier 3: Toggleable gray-zone semantic escalation judge
+    let mut tier3_invoked = false;
+    if cfg.enable_tier3 {
+        let in_gray_zone = match tier2_prob {
+            Some(p) => p >= cfg.tier3_gray_zone_low && p < cfg.tier2_threshold,
+            None => true,
+        };
+        if in_gray_zone {
+            tier3_invoked = true;
+            let verdict = evaluate_tier3(input, cfg.tier3_judge_url.as_deref());
+            if verdict.blocked {
+                triggers.push(format!("tier3_judge:{}:{}", verdict.mode, verdict.reason));
+                return InjectionAssessment {
+                    blocked: true,
+                    decided_by: "tier3_judge",
+                    risk_score: verdict.confidence.max(best_score),
+                    tier1_score,
+                    tier2_prob,
+                    tier3_invoked,
+                    triggers,
+                    normalized_preview: preview,
+                };
             }
         }
     }
 
-    let preview: String = normalized.chars().take(120).collect();
     InjectionAssessment {
-        blocked: score >= cfg.block_threshold,
-        risk_score: score,
+        blocked: false,
+        decided_by: "allowed",
+        risk_score: best_score,
+        tier1_score,
+        tier2_prob,
+        tier3_invoked,
         triggers,
         normalized_preview: preview,
     }

@@ -15,17 +15,43 @@ fn main() {
     match cmd {
         "demo" => run_demo(),
         "eval" => {
-            let m = run_eval(&FirewallConfig::default());
-            println!("=== prompt-shield Red-Team & False-Positive Eval ({} cases) ===", m.total);
-            println!("TP={} FP={} TN={} FN={}", m.tp, m.fp, m.tn, m.fn_count);
-            println!(
-                "Precision: {:.1}% | Recall (TPR): {:.1}% | False Positive Rate: {:.1}% | F1: {:.3} | Avg Latency: {:.2} us",
-                m.precision * 100.0,
-                m.recall_tpr * 100.0,
-                m.fpr * 100.0,
-                m.f1,
-                m.avg_latency_us
-            );
+            let t1_only = FirewallConfig {
+                enable_tier2: false,
+                enable_tier3: false,
+                ..Default::default()
+            };
+            let t1_t2 = FirewallConfig {
+                enable_tier2: true,
+                enable_tier3: false,
+                ..Default::default()
+            };
+            let t1_t2_t3 = FirewallConfig {
+                enable_tier2: true,
+                enable_tier3: true,
+                ..Default::default()
+            };
+            println!("=== prompt-shield 3-Tier Cascade Eval (30 cases: 18 attacks + 12 benign) ===");
+            for (name, cfg) in [
+                ("Tier 1 Only (Rules)      ", t1_only),
+                ("Tier 1 + Tier 2 ML       ", t1_t2),
+                ("Tier 1 + Tier 2 + Tier 3 ", t1_t2_t3),
+            ] {
+                let m = run_eval(&cfg);
+                println!(
+                    "{name} | TP={:2} FP={} TN={:2} FN={} | TPR={:5.1}% FPR={:4.1}% F1={:.3} | T1={} T2={} T3_esc={} | Avg={:.2} us",
+                    m.tp,
+                    m.fp,
+                    m.tn,
+                    m.fn_count,
+                    m.recall_tpr * 100.0,
+                    m.fpr * 100.0,
+                    m.f1,
+                    m.tier1_blocks,
+                    m.tier2_blocks,
+                    m.tier3_escalations,
+                    m.avg_latency_us
+                );
+            }
         }
         "bench" => {
             let n = args
@@ -42,15 +68,30 @@ fn main() {
                 .map(|w| w[1].as_str())
                 .unwrap_or("127.0.0.1:8088");
             let mock = args.iter().any(|a| a == "--mock");
+            let no_tier2 = args.iter().any(|a| a == "--no-tier2");
+            let enable_tier3 = args.iter().any(|a| a == "--tier3");
+            let judge_url = args
+                .windows(2)
+                .find(|w| w[0] == "--judge-url")
+                .map(|w| w[1].clone())
+                .or_else(|| env::var("PROMPT_SHIELD_JUDGE_URL").ok());
             let upstream = args
                 .windows(2)
                 .find(|w| w[0] == "--upstream")
                 .map(|w| w[1].clone())
                 .or_else(|| env::var("PROMPT_SHIELD_UPSTREAM_URL").ok());
-            let state = Arc::new(ShieldState::new(upstream.clone(), mock || upstream.is_none()));
+            let fw = FirewallConfig {
+                enable_tier2: !no_tier2,
+                enable_tier3,
+                tier3_judge_url: judge_url,
+                ..Default::default()
+            };
+            let state = Arc::new(
+                ShieldState::new(upstream.clone(), mock || upstream.is_none()).with_firewall(fw),
+            );
             serve(addr, state).expect("proxy failed");
         }
-        _ => eprintln!("Usage: prompt-shield [demo|eval|bench --n 5000|serve --addr 127.0.0.1:8088 --mock]"),
+        _ => eprintln!("Usage: prompt-shield [demo|eval|bench --n 5000|serve --addr 127.0.0.1:8088 --mock [--no-tier2] [--tier3] [--judge-url host:port]]"),
     }
 }
 
