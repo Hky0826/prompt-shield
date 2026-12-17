@@ -1,0 +1,15 @@
+[package]
+name = "prompt-shield"
+version = "0.1.0"
+edition = "2021"
+description = "Sub-millisecond AI guardrail firewall in Rust: Unicode/base64-aware prompt-injection detection, canary leak traps, Luhn-validated reversible PII vault, and JSON repair."
+license = "MIT"
+
+[[bin]]
+name = "prompt-shield"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
