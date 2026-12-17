@@ -1,6 +1,9 @@
 //! Reversible PII tokenization & re-hydration vault with Luhn credit-card validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PiiKind {
@@ -63,6 +66,119 @@ impl Default for RehydratePolicy {
             restore_ssn: false,
             restore_api_key: false,
         }
+    }
+}
+
+impl RehydratePolicy {
+    pub fn from_flags(
+        restore_email: Option<bool>,
+        restore_ipv4: Option<bool>,
+        restore_card: Option<bool>,
+        restore_ssn: Option<bool>,
+        restore_api_key: Option<bool>,
+    ) -> Self {
+        let def = Self::default();
+        Self {
+            restore_email: restore_email.unwrap_or(def.restore_email),
+            restore_ipv4: restore_ipv4.unwrap_or(def.restore_ipv4),
+            restore_card: restore_card.unwrap_or(def.restore_card),
+            restore_ssn: restore_ssn.unwrap_or(def.restore_ssn),
+            restore_api_key: restore_api_key.unwrap_or(def.restore_api_key),
+        }
+    }
+}
+
+struct VaultEntry {
+    vault: PiiVault,
+    updated_at: Instant,
+}
+
+/// Thread-safe, TTL-evicted per-session PII Vault store for multi-turn / HTTP request-response rehydration.
+pub struct SessionVaultStore {
+    ttl: Duration,
+    max_sessions: usize,
+    seq: AtomicU64,
+    sessions: RwLock<HashMap<String, VaultEntry>>,
+}
+
+impl Default for SessionVaultStore {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(900), 4096)
+    }
+}
+
+impl SessionVaultStore {
+    pub fn new(ttl: Duration, max_sessions: usize) -> Self {
+        Self {
+            ttl,
+            max_sessions: max_sessions.max(1),
+            seq: AtomicU64::new(1),
+            sessions: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn next_session_id(&self) -> String {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("sess_{id:08x}")
+    }
+
+    /// Tokenizes `input` using any existing session vault (creating one if absent) and persists it.
+    pub fn tokenize_for_session(&self, session_id: Option<&str>, input: &str) -> (String, String, usize) {
+        let sid = session_id
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.next_session_id());
+
+        let mut map = self.sessions.write().unwrap();
+        let now = Instant::now();
+        Self::prune_expired_locked(&mut map, now, self.ttl);
+
+        if !map.contains_key(&sid) && map.len() >= self.max_sessions {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, e)| e.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+
+        let entry = map.entry(sid.clone()).or_insert_with(|| VaultEntry {
+            vault: PiiVault::default(),
+            updated_at: now,
+        });
+        entry.updated_at = now;
+        let sanitized = redact_and_tokenize(input, &mut entry.vault);
+        let count = entry.vault.token_to_raw.len();
+        (sid, sanitized, count)
+    }
+
+    /// Rehydrates `output` using the stored vault for `session_id` (if active & unexpired).
+    pub fn rehydrate_for_session(
+        &self,
+        session_id: &str,
+        output: &str,
+        policy: &RehydratePolicy,
+    ) -> String {
+        let mut map = self.sessions.write().unwrap();
+        let now = Instant::now();
+        Self::prune_expired_locked(&mut map, now, self.ttl);
+        if let Some(entry) = map.get_mut(session_id) {
+            entry.updated_at = now;
+            rehydrate(output, &entry.vault, policy)
+        } else {
+            output.to_string()
+        }
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        let mut map = self.sessions.write().unwrap();
+        Self::prune_expired_locked(&mut map, Instant::now(), self.ttl);
+        map.len()
+    }
+
+    fn prune_expired_locked(map: &mut HashMap<String, VaultEntry>, now: Instant, ttl: Duration) {
+        map.retain(|_, entry| now.saturating_duration_since(entry.updated_at) <= ttl);
     }
 }
 

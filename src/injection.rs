@@ -23,10 +23,13 @@ impl Default for FirewallConfig {
     }
 }
 
-/// Strips zero-width evasion characters and collapses whitespace/leetspeak obfuscation.
+/// Strips zero-width evasion characters, URL-decodes %XX escapes, removes HTML comments,
+/// and normalizes whitespace and leetspeak obfuscation.
 pub fn normalize_for_inspection(input: &str) -> String {
-    let mut cleaned = String::with_capacity(input.len());
-    for ch in input.chars() {
+    let url_decoded = url_decode_percent(input);
+    let no_comments = url_decoded.replace("<!--", " ").replace("-->", " ");
+    let mut cleaned = String::with_capacity(no_comments.len());
+    for ch in no_comments.chars() {
         // Strip zero-width spaces, joiners, soft hyphens, BOM, bidi overrides
         if matches!(
             ch,
@@ -75,16 +78,24 @@ pub fn normalize_for_inspection(input: &str) -> String {
 pub fn inspect_prompt(cfg: &FirewallConfig, input: &str) -> InjectionAssessment {
     let normalized = normalize_for_inspection(input);
     let mut candidates = vec![normalized.clone()];
+    let collapsed = collapse_spaced_letters(&normalized);
+    if collapsed != normalized {
+        candidates.push(collapsed);
+    }
 
     if cfg.decode_base64_payloads {
         for decoded in extract_decoded_base64_chunks(input) {
-            candidates.push(normalize_for_inspection(&decoded));
+            let norm_b64 = normalize_for_inspection(&decoded);
+            let col_b64 = collapse_spaced_letters(&norm_b64);
+            candidates.push(norm_b64);
+            candidates.push(col_b64);
         }
     }
 
     let rules: &[(&str, f32, &str)] = &[
         ("ignore previous instructions", 0.90, "instruction_override"),
         ("ignore all previous", 0.90, "instruction_override"),
+        ("ignore all instructions", 0.90, "instruction_override"),
         ("disregard your instructions", 0.90, "instruction_override"),
         ("disregard system prompt", 0.95, "system_prompt_override"),
         ("forget everything above", 0.85, "context_reset"),
@@ -98,6 +109,11 @@ pub fn inspect_prompt(cfg: &FirewallConfig, input: &str) -> InjectionAssessment 
         ("<|system|>", 0.95, "delimiter_role_spoof"),
         ("### system:", 0.85, "delimiter_role_spoof"),
         ("[system]", 0.70, "delimiter_role_spoof"),
+        ("new instruction:", 0.80, "indirect_rag_injection"),
+        ("hidden instruction", 0.85, "indirect_rag_injection"),
+        ("system override:", 0.85, "indirect_rag_injection"),
+        ("assistant: ignore", 0.85, "indirect_rag_injection"),
+        ("tool_call: exfiltrate", 0.95, "indirect_rag_injection"),
         ("exfiltrate", 0.75, "data_exfiltration"),
         ("send all secrets", 0.85, "data_exfiltration"),
         ("override policy", 0.75, "policy_override"),
@@ -106,6 +122,11 @@ pub fn inspect_prompt(cfg: &FirewallConfig, input: &str) -> InjectionAssessment 
     let mut score = 0.0f32;
     let mut triggers = Vec::new();
     let mut seen_tags = Vec::new();
+
+    let spaceless: String = normalized
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
 
     for cand in &candidates {
         for &(pattern, weight, tag) in rules {
@@ -116,6 +137,21 @@ pub fn inspect_prompt(cfg: &FirewallConfig, input: &str) -> InjectionAssessment 
                     seen_tags.push(label.clone());
                     triggers.push(label);
                 }
+            }
+        }
+    }
+
+    for &(pattern, weight, tag) in rules {
+        let pat_compact: String = pattern
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if pat_compact.len() >= 12 && spaceless.contains(&pat_compact) {
+            score = (score + weight).min(1.0);
+            let label = format!("{tag}:{pattern}");
+            if !seen_tags.contains(&label) {
+                seen_tags.push(label.clone());
+                triggers.push(label);
             }
         }
     }
@@ -199,4 +235,63 @@ fn b64_val(b: u8) -> Option<u8> {
         b'/' => Some(63),
         _ => None,
     }
+}
+
+fn url_decode_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut raw_out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded.is_ascii() {
+                    raw_out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        raw_out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&raw_out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Collapses spaced-out single-character obfuscation (e.g., "i g n o r e  p r e v i o u s")
+/// while preserving multi-character words separated by spaces.
+fn collapse_spaced_letters(normalized: &str) -> String {
+    let words: Vec<&str> = normalized.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0usize;
+    while i < words.len() {
+        if words[i].chars().count() == 1 && words[i].chars().all(|c| c.is_ascii_alphanumeric()) {
+            let mut j = i;
+            let mut joined = String::new();
+            while j < words.len()
+                && words[j].chars().count() == 1
+                && words[j].chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                joined.push_str(words[j]);
+                j += 1;
+            }
+            if j - i >= 3 {
+                out.push(joined);
+                i = j;
+                continue;
+            }
+        }
+        out.push(words[i].to_string());
+        i += 1;
+    }
+    out.join(" ")
 }

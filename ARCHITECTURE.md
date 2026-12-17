@@ -2,19 +2,20 @@
 
 ```mermaid
 flowchart LR
-    User["Untrusted Prompt"] --> Norm["Unicode Zero-Width & Leetspeak Normalizer + Base64 Decoder"]
-    Norm --> Firewall["Injection & Jailbreak Risk Scorer"]
-    Firewall -->|Risk >= Threshold| Block403["403 Forbidden (Blocked)"]
-    Firewall -->|Safe| Vault["Reversible PII Vault (Luhn Card, SSN, Email, IPv4, Secrets)"]
-    Vault --> LLM["Upstream LLM (Receives <PII:...> Tokens + Canary)"]
-    LLM --> Canary["Canary Leak Trap"]
+    User["Client / Web Playground (GET /)"] -->|POST /v1/proxy/chat or /v1/guard/request| Norm["Normalizer (Zero-Width, Leetspeak, URL %XX, HTML Comments, Spaced-Letters, Base64)"]
+    Norm --> Firewall["Injection & Indirect RAG Firewall"]
+    Firewall -->|Risk >= Threshold| Block403["403 Forbidden + Risk Triggers"]
+    Firewall -->|Safe| SessionVault["TTL SessionVaultStore (RwLock HashMap<session_id, PiiVault>)"]
+    SessionVault -->|Sanitized Prompt + Canary| Upstream["Upstream HTTP LLM or Built-in Mock Mode"]
+    Upstream --> Canary["Canary Leak Trap"]
     Canary -->|Canary Detected| Leak403["403 Forbidden (System Prompt Leak)"]
-    Canary -->|Clean| Repair["JSON Extractor, Delimiter Balancer & Key Validator"]
+    Canary -->|Clean| Repair["JSON Extractor, Delimiter Balancer & Required-Keys Validator (422 on failure)"]
     Repair --> Rehydrate["Policy-Controlled PII Rehydration"]
+    Rehydrate --> User
 ```
 
 ## Design Highlights
 
-1. **Zero-Dependency Sub-Millisecond Inspection:** Pure-Rust string normalization, base64 decoding, Luhn checksum verification, and JSON validation keep per-request guardrail overhead in the microsecond range.
-2. **Evasion-Resistant Normalization:** Strips invisible zero-width Unicode characters, reverses leetspeak substitutions, and decodes embedded base64 payloads before scoring injection signatures.
-3. **Selective PII Rehydration:** Maps outbound secrets/PII into deterministic `<PII:TYPE_N>` placeholders; restores low-risk fields (e.g., emails) in responses while leaving high-risk secrets (cards, SSNs, API keys) masked by default.
+1. **Zero-Dependency Sub-Millisecond Inspection:** Pure-Rust string normalization, percent-decoding, Base64 decoding, Luhn checksum verification, and JSON validation execute in single-digit microseconds.
+2. **Evasion-Resistant Normalization:** Strips invisible zero-width/bidi Unicode characters and HTML comments (`<!-- -->`), reverses leetspeak substitutions, URL-decodes `%XX` escapes, collapses spaced-letter obfuscation (`i g n o r e`), and inspects decoded Base64 payloads.
+3. **Stateful TTL Session Vault & End-to-End Proxy:** `SessionVaultStore` persists per-session `<PII:TYPE_N>` mappings across HTTP turns (`/v1/guard/request` -> `/v1/guard/response` and `/v1/proxy/chat`) with automatic TTL eviction, restoring low-risk fields (e.g., emails) while keeping cards, SSNs, and API keys masked by default.
